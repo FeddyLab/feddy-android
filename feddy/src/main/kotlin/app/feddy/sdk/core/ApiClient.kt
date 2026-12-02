@@ -10,6 +10,7 @@ import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Date
+import java.util.TreeMap
 
 internal class ApiError(val status: Int, message: String) : Exception(message) {
     val isRateLimited: Boolean get() = status == 429
@@ -32,8 +33,11 @@ internal class ApiClient(
     baseUrl: String,
     private val anonId: String,
     private val device: ContextSource,
+    private val getSyncedDevice: () -> String? = { null },
+    private val setSyncedDevice: (String) -> Unit = {},
 ) {
     private val base = baseUrl.trimEnd('/')
+    private val syncLock = Any()
 
     /**
      * Signed attachment URLs, kept until just before they expire. Scrolling a
@@ -53,14 +57,22 @@ internal class ApiClient(
         avatarUrl: String?,
         attributes: Map<String, Any?>,
     ): String {
+        val context = device.context()
+        val fp = encodedContextJson(context)
         val body = JSONObject()
             .put("external_id", externalId)
             .put("locale", device.locale())
+            .put("platform", device.platform)
+            .put("context", JSONObject(context))
             .put("attributes", JSONObject(sanitizeAttributes(attributes)))
         email?.let { body.put("email", it) }
         name?.let { body.put("name", it) }
         avatarUrl?.let { body.put("avatar_url", it) }
-        return request("v1/contacts/identify", "POST", body).getString("id")
+        val id = request("v1/contacts/identify", "POST", body).getString("id")
+        if (fp != null) {
+            synchronized(syncLock) { setSyncedDevice(fp) }
+        }
+        return id
     }
 
     suspend fun setEmail(email: String) {
@@ -122,7 +134,24 @@ internal class ApiClient(
         request("v1/conversations/$conversationId/read", "POST", JSONObject().put("seen_seq", seenSeq))
     }
 
-    suspend fun unreadCount(): Int = request("v1/unread_count").getInt("unread_count")
+    suspend fun unreadCount(): Int {
+        val fp = encodedContextJson(device.context())
+        val stored = synchronized(syncLock) { getSyncedDevice() }
+        val changed = fp != null && fp != stored
+        val headers = if (changed) {
+            mapOf(
+                "X-Feddy-Platform" to device.platform,
+                "X-Feddy-Context" to encodeBase64Utf8(fp!!),
+            )
+        } else {
+            emptyMap()
+        }
+        val count = request("v1/unread_count", extraHeaders = headers).getInt("unread_count")
+        if (changed) {
+            synchronized(syncLock) { setSyncedDevice(fp!!) }
+        }
+        return count
+    }
 
     /** Permission to write one object, of one type, for one hour. */
     suspend fun createUpload(filename: String, mimeType: String, sizeBytes: Int): UploadSlot {
@@ -196,6 +225,7 @@ internal class ApiClient(
         method: String = "GET",
         body: JSONObject? = null,
         idempotencyKey: String? = null,
+        extraHeaders: Map<String, String> = emptyMap(),
     ): JSONObject = withContext(Dispatchers.IO) {
         val connection = open("$base/$path", method)
         try {
@@ -205,6 +235,9 @@ internal class ApiClient(
             // translates server-side and falls back to the default text.
             connection.setRequestProperty("X-Feddy-Locale", device.locale())
             connection.setRequestProperty("Accept", "application/json")
+            for ((k, v) in extraHeaders) {
+                connection.setRequestProperty(k, v)
+            }
             idempotencyKey?.let { connection.setRequestProperty("Idempotency-Key", it) }
             if (body != null) {
                 val bytes = body.toString().toByteArray(Charsets.UTF_8)
@@ -241,6 +274,34 @@ internal class ApiClient(
     }
 
     companion object {
+        private fun encodedContextJson(context: Map<String, String>): String? {
+            val nonEmpty = TreeMap<String, String>()
+            for ((k, v) in context) {
+                if (v.isNotEmpty()) nonEmpty[k] = v
+            }
+            if (nonEmpty.isEmpty()) return null
+            return JSONObject(nonEmpty as Map<*, *>).toString()
+        }
+
+        private const val BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+        internal fun encodeBase64Utf8(text: String): String {
+            val bytes = text.toByteArray(Charsets.UTF_8)
+            val out = StringBuilder((bytes.size + 2) / 3 * 4)
+            var i = 0
+            while (i < bytes.size) {
+                val b0 = bytes[i].toInt() and 0xff
+                val b1 = if (i + 1 < bytes.size) bytes[i + 1].toInt() and 0xff else -1
+                val b2 = if (i + 2 < bytes.size) bytes[i + 2].toInt() and 0xff else -1
+                out.append(BASE64_ALPHABET[b0 shr 2])
+                out.append(BASE64_ALPHABET[((b0 and 0x03) shl 4) or (if (b1 >= 0) b1 shr 4 else 0)])
+                out.append(if (b1 >= 0) BASE64_ALPHABET[((b1 and 0x0f) shl 2) or (if (b2 >= 0) b2 shr 6 else 0)] else '=')
+                out.append(if (b2 >= 0) BASE64_ALPHABET[b2 and 0x3f] else '=')
+                i += 3
+            }
+            return out.toString()
+        }
+
         /**
          * Keeps only JSON scalars; a Date becomes an ISO 8601 string. Anything
          * else is dropped here, as the server drops out-of-contract values.

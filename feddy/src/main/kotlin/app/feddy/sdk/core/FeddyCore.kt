@@ -72,7 +72,14 @@ internal object FeddyCore {
         val app = context.applicationContext as Application
         prefs = Prefs(app)
         device = DeviceContext(app)
-        val api = ApiClient(projectId, apiUrl, prefs.anonId(), device)
+        val api = ApiClient(
+            projectId = projectId,
+            baseUrl = apiUrl,
+            anonId = prefs.anonId(),
+            device = device,
+            getSyncedDevice = { prefs.syncedDevice },
+            setSyncedDevice = { prefs.syncedDevice = it },
+        )
         client = api
         identityQueue = IdentityQueue(scope) { payload ->
             api.identify(payload.externalId, payload.email, payload.name, payload.avatarUrl, payload.attributes)

@@ -51,10 +51,15 @@ internal class Prefs(context: Context) {
         }
         set(value) = prefs.edit { putString(POPUP_SHOWN, JSONObject(value as Map<*, *>).toString()) }
 
+    var syncedDevice: String?
+        get() = prefs.getString(SYNCED_DEVICE, null)
+        set(value) = prefs.edit { putString(SYNCED_DEVICE, value) }
+
     private companion object {
         const val ANON_ID = "anon_id"
         const val EMAIL_KNOWN = "email_known"
         const val EMAIL_ASK_DISMISSED = "email_ask_dismissed"
         const val POPUP_SHOWN = "reply_popup_shown"
+        const val SYNCED_DEVICE = "synced_device_v1"
     }
 }
